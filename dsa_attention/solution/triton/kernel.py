@@ -170,8 +170,8 @@ def kernel(
     ckv_flat = ckv_cache.reshape(-1, head_ckv)
     kpe_flat = kpe_cache.reshape(-1, head_kpe)
 
-    BLOCK_KV = 128  # KV entries per parallel chunk
-    N_PAR    = topk // BLOCK_KV  # 2048 / 128 = 16 chunks
+    BLOCK_KV = 64   # KV entries per parallel chunk — sweet spot
+    N_PAR    = topk // BLOCK_KV  # 2048 / 64 = 32 chunks
     device   = q_nope.device
 
     # Partial result buffers
