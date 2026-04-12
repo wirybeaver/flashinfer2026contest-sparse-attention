@@ -1,39 +1,32 @@
 """
-DSA TopK Indexer - Mirrors the definition reference implementation exactly.
+DSA TopK Indexer - Optimized vectorized implementation.
 
-Uses vectorized PyTorch with sorted=True topk for deterministic output.
-This will be used as the correctness baseline before optimizing with Triton.
+Key optimization: only dequantize pages referenced in block_table, not all pages.
+- Before: dequantize all num_pages (up to 11923 pages = ~390MB)
+- After: dequantize only batch*max_num_pages (up to 2821 pages = ~91MB)
+- For batch=1, max_pages=1: 12500x less work on dequantization!
+
+Correctness: still uses individual per-batch torch.matmul to maintain
+bit-exact numerical equivalence with the reference implementation.
 """
 
 import torch
 
 
-def _dequant_fp8_kv_cache(k_index_cache_fp8: torch.Tensor) -> torch.Tensor:
-    """
-    Dequantize k_index_cache_fp8 from deep_gemm format.
-
-    Input: [num_pages, page_size, 1, 132] int8 (viewed as uint8)
-    Per-page memory: [FP8 data: page_size*128 bytes][Scale: page_size*4 bytes]
-
-    Output: [num_pages, page_size, 128] float32
-    """
-    k = k_index_cache_fp8.view(torch.uint8)
-    num_pages, page_size, num_heads, head_dim_sf = k.shape
+def _dequant_selected_pages(
+    k_fp8: torch.Tensor,   # [N, page_size, 1, 132] int8 (only selected pages)
+) -> torch.Tensor:
+    """Dequantize N selected pages → [N, page_size, 128] float32."""
+    k_u8 = k_fp8.view(torch.uint8)
+    N, page_size, _, head_dim_sf = k_u8.shape
     head_dim = head_dim_sf - 4  # 128
 
-    # Flat per-page view: [num_pages, page_size * 132]
-    kv_flat = k.view(num_pages, page_size * head_dim_sf)
-
-    # FP8 block: first page_size * head_dim bytes
-    fp8_bytes  = kv_flat[:, :page_size * head_dim].contiguous()
-    fp8_tensor = fp8_bytes.view(num_pages, page_size, head_dim).view(torch.float8_e4m3fn)
-    fp8_float  = fp8_tensor.to(torch.float32)  # [num_pages, page_size, head_dim]
-
-    # Scale block: last page_size * 4 bytes → [num_pages, page_size, 1] float32
+    kv_flat     = k_u8.view(N, page_size * head_dim_sf)
+    fp8_bytes   = kv_flat[:, :page_size * head_dim].contiguous()
+    fp8_float   = fp8_bytes.view(N, page_size, head_dim).view(torch.float8_e4m3fn).to(torch.float32)
     scale_bytes = kv_flat[:, page_size * head_dim:].contiguous()
-    scale       = scale_bytes.view(num_pages, page_size, 4).view(torch.float32)
-
-    return fp8_float * scale  # [num_pages, page_size, head_dim]
+    scale       = scale_bytes.view(N, page_size, 4).view(torch.float32)  # [N, page_size, 1]
+    return (fp8_float * scale).contiguous()  # [N, page_size, head_dim]
 
 
 @torch.no_grad()
@@ -45,43 +38,49 @@ def kernel(
     block_table: torch.Tensor,       # [batch, max_num_pages] int32
     topk_indices: torch.Tensor,      # [batch, 2048] int32 (pre-allocated output)
 ):
-    batch_size, num_index_heads, index_head_dim = q_index_fp8.shape
-    num_pages, page_size, _, _ = k_index_cache_fp8.shape
-    topk = topk_indices.shape[1]  # 2048
-
-    device = q_index_fp8.device
-
-    # Dequantize inputs (matches reference exactly)
-    q = q_index_fp8.to(torch.float32)         # [batch, heads, head_dim]
-    K_all = _dequant_fp8_kv_cache(k_index_cache_fp8)  # [num_pages, page_size, head_dim]
+    batch_size    = q_index_fp8.shape[0]
+    head_dim      = q_index_fp8.shape[2]   # 128
+    page_size     = k_index_cache_fp8.shape[1]  # 64
+    max_num_pages = block_table.shape[1]
+    topk          = topk_indices.shape[1]  # 2048
 
     topk_indices.fill_(-1)
 
+    # Pre-process Q: float8_e4m3fn → float32
+    q_f32 = q_index_fp8.to(torch.float32)   # [batch, 64, 128]
+
+    # ── Gather ONLY the pages referenced in block_table ──
+    # Instead of dequantizing all num_pages, only dequantize the pages we need.
+    # block_table: [batch, max_num_pages] int32
+    page_idx_flat = block_table.to(torch.long).reshape(-1)      # [batch * max_num_pages]
+    k_selected    = k_index_cache_fp8[page_idx_flat]            # [batch*max_pages, ps, 1, 132]
+    K_pages       = _dequant_selected_pages(k_selected)         # [batch*max_pages, ps, hd]
+
+    # Reshape to [batch, max_num_pages * page_size, head_dim]
+    max_seq   = max_num_pages * page_size
+    K_gathered = K_pages.reshape(batch_size, max_seq, head_dim)  # [batch, max_seq, hd]
+
+    # ── Per-batch individual matmul (numerically identical to reference) ──
     for b in range(batch_size):
         seq_len = int(seq_lens[b].item())
         if seq_len == 0:
             continue
 
-        num_pages_for_seq = (seq_len + page_size - 1) // page_size
-        page_indices = block_table[b, :num_pages_for_seq].to(torch.long)
+        K_b  = K_gathered[b, :seq_len]     # [seq_len, head_dim]
+        q_b  = q_f32[b]                    # [64, head_dim]
+        w_b  = weights[b]                  # [64]
 
-        K_paged = K_all[page_indices]                              # [num_pages_for_seq, page_size, head_dim]
-        K       = K_paged.reshape(-1, index_head_dim)[:seq_len]   # [seq_len, head_dim]
+        # Matches reference exactly
+        scores       = q_b @ K_b.T
+        scores_relu  = torch.relu(scores)
+        final_scores = (scores_relu * w_b[:, None]).sum(0)  # [seq_len]
 
-        q_b = q[b]      # [num_heads, head_dim]
-        w   = weights[b]  # [num_heads]
+        actual_k = min(topk, seq_len)
+        _, topk_pos = torch.topk(final_scores, actual_k)   # sorted=True (default)
 
-        scores         = q_b @ K.T                          # [num_heads, seq_len]
-        scores_relu    = torch.relu(scores)                 # [num_heads, seq_len]
-        weighted_scores = scores_relu * w[:, None]          # [num_heads, seq_len]
-        final_scores   = weighted_scores.sum(dim=0)         # [seq_len]
+        page_in_seq    = (topk_pos // page_size).to(torch.long)
+        offset_in_page = topk_pos % page_size
+        phys_page      = block_table[b, page_in_seq]
+        phys_tok       = phys_page * page_size + offset_in_page.to(torch.int32)
 
-        actual_topk = min(topk, seq_len)
-        _, topk_idx = torch.topk(final_scores, actual_topk)  # sorted=True (default)
-
-        page_idx_per_token = topk_idx // page_size
-        offset_per_token   = topk_idx % page_size
-        global_page_idx    = page_indices[page_idx_per_token]
-        topk_tokens        = global_page_idx * page_size + offset_per_token
-
-        topk_indices[b, :actual_topk] = topk_tokens.to(torch.int32)
+        topk_indices[b, :actual_k] = phys_tok
