@@ -130,7 +130,7 @@ def kernel(
     ckv_flat = ckv_cache.reshape(-1, head_ckv)
     kpe_flat = kpe_cache.reshape(-1, head_kpe)
 
-    BLOCK_KV = 64
+    BLOCK_KV = 128   # Larger tile → fewer iterations, better TC utilization
 
     grid = (num_tokens,)
     _attention_kernel[grid](
@@ -148,5 +148,6 @@ def kernel(
         HEAD_KPE_C=head_kpe,
         TOPK_C=topk,
         BLOCK_KV=BLOCK_KV,
-        num_warps=8,   # More warps for better parallelism
+        num_warps=8,
+        num_stages=2,  # Software pipelining: prefetch next KV while computing current
     )
