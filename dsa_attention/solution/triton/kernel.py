@@ -1,10 +1,16 @@
 """
-DSA Sparse Attention Triton Kernel - Optimized for B200 Tensor Cores.
+DSA Sparse Attention Triton Kernel - Split-KV for B200 SM utilization.
 
-Key changes from initial version:
-1. Use bfloat16 inputs for tl.dot → Blackwell TC throughput (~9x vs FP32 CUDA cores)
-2. Tune BLOCK_KV for better SM coverage and register usage
-3. Accumulate in float32 for precision
+Problem: single-pass kernel has only 1-8 programs (1 per token) on 132 SMs → 6% utilization.
+
+Solution: Split-KV parallel attention
+- Scatter pass: Grid=[num_tokens, N_PAR] processes N_PAR KV chunks in parallel
+- Merge pass: Grid=[num_tokens, num_heads] merges N_PAR partial softmax results
+- With N_PAR=16 and num_tokens=8: 128 scatter + 128 merge = 256 programs → 97% SM utilization
+
+Each scatter program processes BLOCK_KV=128 KV entries for ALL 16 heads:
+- Kc tile: 128×512 bf16 = 128KB (fits in 256KB SRAM)
+- Uses bfloat16 tl.dot → Blackwell tensor cores
 """
 
 import torch
@@ -13,28 +19,26 @@ import triton.language as tl
 
 
 @triton.jit
-def _attention_kernel(
-    # Queries: [num_tokens, NUM_HEADS, HEAD_CKV/KPE] bfloat16
+def _scatter_kernel(
     q_nope_ptr, q_nope_stride_tok, q_nope_stride_head,
     q_pe_ptr,   q_pe_stride_tok,   q_pe_stride_head,
-    # KV caches (flat)
     ckv_ptr, ckv_stride_tok,
     kpe_ptr, kpe_stride_tok,
-    # Sparse indices
     si_ptr, si_stride_tok,
     sm_scale,
-    # Outputs
-    out_ptr, out_stride_tok, out_stride_head,
-    lse_ptr, lse_stride_tok,
+    # Partial outputs [num_tokens, N_PAR, num_heads, head_ckv] f32
+    pacc_ptr, pm_ptr, pl_ptr,
+    pacc_stride_tok, pacc_stride_par,   # pacc_stride_head = HEAD_CKV_C
+    pm_stride_tok,   pm_stride_par,     # pm stride over heads = 1
     num_tokens,
-    # Compile-time
     NUM_HEADS_C: tl.constexpr,
     HEAD_CKV_C:  tl.constexpr,
     HEAD_KPE_C:  tl.constexpr,
-    TOPK_C:      tl.constexpr,
     BLOCK_KV:    tl.constexpr,
+    TOPK_C:      tl.constexpr,
 ):
     token_id = tl.program_id(0)
+    par_id   = tl.program_id(1)
     if token_id >= num_tokens:
         return
 
@@ -43,69 +47,105 @@ def _attention_kernel(
     dim_kpe    = tl.arange(0, HEAD_KPE_C)
     kv_range   = tl.arange(0, BLOCK_KV)
 
-    # Load Q in bfloat16 (for TC)
-    qn_offsets = (token_id * q_nope_stride_tok
-                  + head_range[:, None] * q_nope_stride_head
-                  + dim_ckv[None, :])
-    q_nope = tl.load(q_nope_ptr + qn_offsets)   # [16, 512] bf16
+    # Load Q for all heads: [16, 512] and [16, 64] bf16
+    qn_offsets = token_id * q_nope_stride_tok + head_range[:, None] * q_nope_stride_head + dim_ckv[None, :]
+    q_nope = tl.load(q_nope_ptr + qn_offsets)        # [16, 512] bf16
 
-    qp_offsets = (token_id * q_pe_stride_tok
-                  + head_range[:, None] * q_pe_stride_head
-                  + dim_kpe[None, :])
-    q_pe = tl.load(q_pe_ptr + qp_offsets)        # [16, 64] bf16
+    qp_offsets = token_id * q_pe_stride_tok + head_range[:, None] * q_pe_stride_head + dim_kpe[None, :]
+    q_pe = tl.load(q_pe_ptr + qp_offsets)             # [16, 64] bf16
 
     sm_scale_f = sm_scale.to(tl.float32)
 
-    m_i = tl.full([NUM_HEADS_C], value=-1e38, dtype=tl.float32)
-    l_i = tl.zeros([NUM_HEADS_C], dtype=tl.float32)
-    acc = tl.zeros([NUM_HEADS_C, HEAD_CKV_C], dtype=tl.float32)
+    # KV chunk for this program
+    kv_start   = par_id * BLOCK_KV
+    si_offsets = token_id * si_stride_tok + kv_start + kv_range
+    sparse_idx = tl.load(si_ptr + si_offsets)          # [BLOCK_KV] int32
 
-    si_base = token_id * si_stride_tok
+    valid    = (sparse_idx >= 0) & (kv_range < TOPK_C)
+    safe_idx = tl.where(valid, sparse_idx, 0).to(tl.int64)
 
-    for kv_start in range(0, TOPK_C, BLOCK_KV):
-        sparse_idx = tl.load(si_ptr + si_base + kv_start + kv_range)
-        valid = (sparse_idx >= 0) & (kv_start + kv_range < TOPK_C)
-        safe_idx = tl.where(valid, sparse_idx, 0).to(tl.int64)
+    kc_offsets = safe_idx[:, None] * ckv_stride_tok + dim_ckv[None, :]
+    kc = tl.load(ckv_ptr + kc_offsets, mask=valid[:, None], other=0.0)   # [BLOCK_KV, 512] bf16
 
-        # Gather Kc [BLOCK_KV, 512] bf16
-        kc_offsets = safe_idx[:, None] * ckv_stride_tok + dim_ckv[None, :]
-        kc = tl.load(ckv_ptr + kc_offsets, mask=valid[:, None], other=0.0)  # bf16
+    kp_offsets = safe_idx[:, None] * kpe_stride_tok + dim_kpe[None, :]
+    kp = tl.load(kpe_ptr + kp_offsets, mask=valid[:, None], other=0.0)   # [BLOCK_KV, 64] bf16
 
-        # Gather Kp [BLOCK_KV, 64] bf16
-        kp_offsets = safe_idx[:, None] * kpe_stride_tok + dim_kpe[None, :]
-        kp = tl.load(kpe_ptr + kp_offsets, mask=valid[:, None], other=0.0)  # bf16
+    # Logits: [16, BLOCK_KV] using bf16 tensor cores
+    logits = tl.dot(q_nope, tl.trans(kc)) + tl.dot(q_pe, tl.trans(kp))
+    logits  = logits * sm_scale_f
+    logits  = tl.where(valid[None, :], logits, -1e38)
 
-        # Logits using bf16 → tensor cores! [16, BLOCK_KV] f32 acc
-        logits = tl.dot(q_nope, tl.trans(kc))
-        logits = logits + tl.dot(q_pe, tl.trans(kp))
-        logits = logits * sm_scale_f
-        logits = tl.where(valid[None, :], logits, -1e38)
+    # Partial online softmax for this chunk
+    m_ij = tl.max(logits, axis=1)                     # [16]
+    p    = tl.exp(logits - m_ij[:, None])              # [16, BLOCK_KV]
+    l_ij = tl.sum(p, axis=1)                           # [16]
+    acc  = tl.dot(p.to(kc.dtype), kc)                 # [16, 512] f32 (bf16 TC)
 
-        # Online softmax
-        m_ij = tl.max(logits, axis=1)
-        p    = tl.exp(logits - m_ij[:, None])
+    # Store partial results
+    # pacc[token_id, par_id, head, dim] = acc
+    pacc_base    = token_id * pacc_stride_tok + par_id * pacc_stride_par
+    pacc_offsets = pacc_base + head_range[:, None] * HEAD_CKV_C + dim_ckv[None, :]
+    tl.store(pacc_ptr + pacc_offsets, acc)
 
-        m_new  = tl.maximum(m_i, m_ij)
-        alpha  = tl.exp(m_i   - m_new)
-        beta   = tl.exp(m_ij  - m_new)
-        l_tile = tl.sum(p, axis=1)
-        l_i    = alpha * l_i + beta * l_tile
-        m_i    = m_new
+    pm_base = token_id * pm_stride_tok + par_id * pm_stride_par
+    tl.store(pm_ptr + pm_base + head_range, m_ij)
+    tl.store(pl_ptr + pm_base + head_range, l_ij)
 
-        # Output accumulation: p @ Kc using bf16 → tensor cores!
-        p_v = tl.dot(p.to(kc.dtype), kc)         # [16, BLOCK_KV] bf16 × [BLOCK_KV, 512] bf16
-        acc = alpha[:, None] * acc + beta[:, None] * p_v
 
-    l_safe   = tl.maximum(l_i, 1e-9)
-    out_f32  = acc / l_safe[:, None]
-    lse      = (m_i + tl.log(l_safe)) * 1.4426950408889634
+@triton.jit
+def _merge_kernel(
+    pacc_ptr, pm_ptr, pl_ptr,
+    pacc_stride_tok, pacc_stride_par,
+    pm_stride_tok,   pm_stride_par,
+    out_ptr, out_stride_tok, out_stride_head,
+    lse_ptr, lse_stride_tok,
+    num_tokens,
+    N_PAR:       tl.constexpr,
+    NUM_HEADS_C: tl.constexpr,
+    HEAD_CKV_C:  tl.constexpr,
+):
+    """One program per (token, head). Merges N_PAR partial softmax states."""
+    token_id = tl.program_id(0)
+    head_id  = tl.program_id(1)
+    if token_id >= num_tokens:
+        return
 
-    out_base    = token_id * out_stride_tok
-    out_offsets = out_base + head_range[:, None] * out_stride_head + dim_ckv[None, :]
-    tl.store(out_ptr + out_offsets, out_f32.to(tl.bfloat16))
+    dim_ckv   = tl.arange(0, HEAD_CKV_C)
+    par_range = tl.arange(0, N_PAR)
 
-    lse_offsets = token_id * lse_stride_tok + head_range
-    tl.store(lse_ptr + lse_offsets, lse)
+    # Load all partial m and l: [N_PAR]
+    pm_base    = token_id * pm_stride_tok + head_id
+    pm_offsets = pm_base + par_range * pm_stride_par
+    m_parts    = tl.load(pm_ptr + pm_offsets)  # [N_PAR]
+    l_parts    = tl.load(pl_ptr + pm_offsets)  # [N_PAR] (pl shares layout with pm)
+
+    # Compute global max and sum
+    m_global = tl.max(m_parts)
+    alpha    = tl.exp(m_parts - m_global)       # [N_PAR]
+    l_global = tl.sum(alpha * l_parts)
+
+    # Merge acc using a loop (avoids subscripting alpha[i])
+    # Instead, reload m_i per chunk from global memory to compute per-chunk scale
+    merged_acc = tl.zeros([HEAD_CKV_C], dtype=tl.float32)
+    for i in range(N_PAR):
+        # Load m_i and l_i from global memory for chunk i
+        pm_offset_i = token_id * pm_stride_tok + i * pm_stride_par + head_id
+        m_i = tl.load(pm_ptr + pm_offset_i)    # scalar
+        ai  = tl.exp(m_i - m_global)           # scalar weight
+
+        # Load partial acc for (token, chunk_i, head)
+        pacc_base = (token_id * pacc_stride_tok
+                     + i * pacc_stride_par
+                     + head_id * HEAD_CKV_C)
+        acc_i = tl.load(pacc_ptr + pacc_base + dim_ckv)  # [HEAD_CKV_C]
+        merged_acc = merged_acc + (ai / tl.maximum(l_global, 1e-9)) * acc_i
+
+    out_base = token_id * out_stride_tok + head_id * out_stride_head
+    tl.store(out_ptr + out_base + dim_ckv, merged_acc.to(tl.bfloat16))
+
+    l_safe = tl.maximum(l_global, 1e-9)
+    lse    = (m_global + tl.log(l_safe)) * 1.4426950408889634
+    tl.store(lse_ptr + token_id * lse_stride_tok + head_id, lse)
 
 
 def kernel(
@@ -119,10 +159,10 @@ def kernel(
     lse: torch.Tensor,
 ):
     num_tokens = q_nope.shape[0]
-    num_heads  = q_nope.shape[1]
-    head_ckv   = q_nope.shape[2]
-    head_kpe   = q_pe.shape[2]
-    topk       = sparse_indices.shape[1]
+    num_heads  = q_nope.shape[1]   # 16
+    head_ckv   = q_nope.shape[2]   # 512
+    head_kpe   = q_pe.shape[2]     # 64
+    topk       = sparse_indices.shape[1]  # 2048
 
     if num_tokens == 0:
         return
@@ -130,24 +170,51 @@ def kernel(
     ckv_flat = ckv_cache.reshape(-1, head_ckv)
     kpe_flat = kpe_cache.reshape(-1, head_kpe)
 
-    BLOCK_KV = 128   # Larger tile → fewer iterations, better TC utilization
+    BLOCK_KV = 128  # KV entries per parallel chunk
+    N_PAR    = topk // BLOCK_KV  # 2048 / 128 = 16 chunks
+    device   = q_nope.device
 
-    grid = (num_tokens,)
-    _attention_kernel[grid](
+    # Partial result buffers
+    # pacc: [num_tokens, N_PAR, num_heads, head_ckv] f32
+    pacc = torch.empty(num_tokens, N_PAR, num_heads, head_ckv,
+                       dtype=torch.float32, device=device)
+    # pm, pl: [num_tokens, N_PAR, num_heads] f32 (stored flat per head)
+    pm   = torch.empty(num_tokens, N_PAR, num_heads,
+                       dtype=torch.float32, device=device)
+    pl   = torch.empty(num_tokens, N_PAR, num_heads,
+                       dtype=torch.float32, device=device)
+
+    # Pass 1: Scatter - compute partial softmax per KV chunk
+    _scatter_kernel[(num_tokens, N_PAR)](
         q_nope, q_nope.stride(0), q_nope.stride(1),
         q_pe,   q_pe.stride(0),   q_pe.stride(1),
         ckv_flat, ckv_flat.stride(0),
         kpe_flat, kpe_flat.stride(0),
         sparse_indices, sparse_indices.stride(0),
         sm_scale,
-        output, output.stride(0), output.stride(1),
-        lse, lse.stride(0),
+        pacc, pm, pl,
+        pacc.stride(0), pacc.stride(1),
+        pm.stride(0),   pm.stride(1),
         num_tokens,
         NUM_HEADS_C=num_heads,
         HEAD_CKV_C=head_ckv,
         HEAD_KPE_C=head_kpe,
-        TOPK_C=topk,
         BLOCK_KV=BLOCK_KV,
+        TOPK_C=topk,
         num_warps=8,
-        num_stages=2,  # Software pipelining: prefetch next KV while computing current
+        num_stages=2,
+    )
+
+    # Pass 2: Merge - combine partial softmax states
+    _merge_kernel[(num_tokens, num_heads)](
+        pacc, pm, pl,
+        pacc.stride(0), pacc.stride(1),
+        pm.stride(0),   pm.stride(1),
+        output, output.stride(0), output.stride(1),
+        lse,   lse.stride(0),
+        num_tokens,
+        N_PAR=N_PAR,
+        NUM_HEADS_C=num_heads,
+        HEAD_CKV_C=head_ckv,
+        num_warps=4,
     )
