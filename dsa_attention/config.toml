@@ -1,0 +1,8 @@
+[solution]
+name = "eigenvalue-dsa-attention-solution-v1"      # Solution name
+definition = "dsa_sparse_attention_h16_ckv512_kpe64_topk2048_ps64"          # Track: fused_moe | sparse_attention | gated_delta_net
+author = "eigenvalue/wirybeaver"              # Team/author name
+
+[build]
+language = "triton"               # triton | cuda
+entry_point = "kernel.py::kernel"            # Kernel function name
