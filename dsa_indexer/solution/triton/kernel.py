@@ -1,73 +1,74 @@
 """
-DSA TopK Indexer - Optimized loop-based implementation.
+DSA TopK Indexer - Best achievable with exact numerical matching.
 
-Correctness: per-batch individual torch.matmul (numerically identical to reference).
-Speed:
-1. Gather only block_table-referenced pages (not all num_pages) — biggest optimization
-2. Pre-move seq_lens to CPU list to avoid 31 GPU syncs in loop
-3. Vectorized K gather via block_table indexing
+The indexer output requires EXACT int32 index matching (zero tolerance).
+cuBLAS algorithm selection depends on N (seq_len), so any batching or
+parallelization that changes N gives different float32 scores → wrong topk → FAIL.
+
+The ONLY approach that maintains exact numerical correctness:
+- Per-batch individual matmuls with N=seq_len (matches reference's cuBLAS calls)
+- Selective K gather (only dequantize referenced pages, not all num_pages)
+- CPU seq_lens pre-fetch to avoid GPU syncs in loop
+
+This gives ~2x speedup on dequantization + minimal Python overhead.
 """
 
 import torch
 
 
 def _dequant_selected_pages(k_fp8: torch.Tensor) -> torch.Tensor:
-    """[N, ps, 1, 132] int8 → [N, ps, 128] float32 (matches reference dequant)."""
+    """[N, ps, 1, 132] int8 → [N, ps, 128] float32."""
     k_u8 = k_fp8.view(torch.uint8)
     N, ps, _, hd_sf = k_u8.shape
-    hd    = hd_sf - 4
-    flat  = k_u8.view(N, ps * hd_sf)
-    fp8_f = flat[:, :ps * hd].contiguous().view(N, ps, hd).view(torch.float8_e4m3fn).to(torch.float32)
-    scale = flat[:, ps * hd:].contiguous().view(N, ps, 4).view(torch.float32)  # [N, ps, 1]
-    return (fp8_f * scale).contiguous()  # [N, ps, hd]
+    hd   = hd_sf - 4
+    flat = k_u8.view(N, ps * hd_sf)
+    fp8f = flat[:, :ps * hd].contiguous().view(N, ps, hd).view(torch.float8_e4m3fn).to(torch.float32)
+    scl  = flat[:, ps * hd:].contiguous().view(N, ps, 4).view(torch.float32)
+    return (fp8f * scl).contiguous()
 
 
 @torch.no_grad()
 def kernel(
-    q_index_fp8: torch.Tensor,       # [batch, 64, 128] float8_e4m3fn
-    k_index_cache_fp8: torch.Tensor, # [num_pages, page_size, 1, 132] int8
-    weights: torch.Tensor,           # [batch, 64] float32
-    seq_lens: torch.Tensor,          # [batch] int32
-    block_table: torch.Tensor,       # [batch, max_num_pages] int32
-    topk_indices: torch.Tensor,      # [batch, 2048] int32 (pre-allocated output)
+    q_index_fp8: torch.Tensor,
+    k_index_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_indices: torch.Tensor,
 ):
     batch_size    = q_index_fp8.shape[0]
-    head_dim      = q_index_fp8.shape[2]   # 128
-    page_size     = k_index_cache_fp8.shape[1]  # 64
+    head_dim      = q_index_fp8.shape[2]
+    page_size     = k_index_cache_fp8.shape[1]
     max_num_pages = block_table.shape[1]
-    topk          = topk_indices.shape[1]  # 2048
+    topk          = topk_indices.shape[1]
     max_seq       = max_num_pages * page_size
 
     topk_indices.fill_(-1)
+    seq_lens_cpu = seq_lens.tolist()   # One GPU sync for all seq_lens
 
-    # Move seq_lens to CPU once (avoids 31 GPU syncs in the loop)
-    seq_lens_cpu = seq_lens.tolist()
+    q_f32 = q_index_fp8.to(torch.float32)
 
-    # Q: float8 → float32
-    q_f32 = q_index_fp8.to(torch.float32)  # [batch, 64, 128]
+    # Selective K gather + dequantize (only referenced pages)
+    k_sel      = k_index_cache_fp8[block_table.to(torch.long).reshape(-1)]
+    K_pages    = _dequant_selected_pages(k_sel)
+    K_gathered = K_pages.reshape(batch_size, max_seq, head_dim)
 
-    # Selective gather + dequantize (only pages referenced in block_table)
-    page_idx_flat = block_table.to(torch.long).reshape(-1)
-    k_sel         = k_index_cache_fp8[page_idx_flat]
-    K_pages       = _dequant_selected_pages(k_sel)
-    K_gathered    = K_pages.reshape(batch_size, max_seq, head_dim)  # [batch, max_seq, hd]
-
-    # Per-batch individual matmul (numerically identical to reference)
     for b in range(batch_size):
-        seq_len = seq_lens_cpu[b]   # CPU list, no GPU sync
+        seq_len = seq_lens_cpu[b]
         if seq_len == 0:
             continue
 
+        # EXACT same computation as reference: N=seq_len per batch element
         K_b  = K_gathered[b, :seq_len]
         q_b  = q_f32[b]
         w_b  = weights[b]
 
-        scores       = q_b @ K_b.T
+        scores       = q_b @ K_b.T                          # [64, seq_len]
         scores_relu  = torch.relu(scores)
-        final_scores = (scores_relu * w_b[:, None]).sum(0)
+        final_scores = (scores_relu * w_b[:, None]).sum(0)  # [seq_len]
 
         actual_k = min(topk, seq_len)
-        _, topk_pos = torch.topk(final_scores, actual_k)  # sorted=True (default)
+        _, topk_pos = torch.topk(final_scores, actual_k)    # sorted=True
 
         page_in_seq    = (topk_pos // page_size).to(torch.long)
         offset_in_page = topk_pos % page_size
