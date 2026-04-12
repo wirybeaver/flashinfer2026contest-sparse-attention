@@ -3,9 +3,9 @@ DSA TopK Indexer - Optimized loop-based implementation.
 
 Correctness: per-batch individual torch.matmul (numerically identical to reference).
 Speed:
-1. Gather only block_table-referenced pages (not all num_pages)
+1. Gather only block_table-referenced pages (not all num_pages) — biggest optimization
 2. Pre-move seq_lens to CPU list to avoid 31 GPU syncs in loop
-3. Pre-slice K (vectorized gather avoids loop-internal slicing)
+3. Vectorized K gather via block_table indexing
 """
 
 import torch
@@ -40,36 +40,34 @@ def kernel(
 
     topk_indices.fill_(-1)
 
-    # ── Move seq_lens to CPU once (avoids 31 GPU syncs in the loop) ──
-    seq_lens_cpu = seq_lens.tolist()   # single GPU→CPU copy, returns list of Python ints
+    # Move seq_lens to CPU once (avoids 31 GPU syncs in the loop)
+    seq_lens_cpu = seq_lens.tolist()
 
-    # ── Q: float8 → float32 ──
+    # Q: float8 → float32
     q_f32 = q_index_fp8.to(torch.float32)  # [batch, 64, 128]
 
-    # ── Selective gather + dequantize ──
-    # Only dequantize pages actually referenced, not all num_pages
-    page_idx_flat = block_table.to(torch.long).reshape(-1)      # [batch * max_num_pages]
-    k_sel         = k_index_cache_fp8[page_idx_flat]            # [batch*max_pages, ps, 1, 132]
-    K_pages       = _dequant_selected_pages(k_sel)              # [batch*max_pages, ps, hd]
+    # Selective gather + dequantize (only pages referenced in block_table)
+    page_idx_flat = block_table.to(torch.long).reshape(-1)
+    k_sel         = k_index_cache_fp8[page_idx_flat]
+    K_pages       = _dequant_selected_pages(k_sel)
     K_gathered    = K_pages.reshape(batch_size, max_seq, head_dim)  # [batch, max_seq, hd]
 
-    # ── Per-batch individual matmul (numerically identical to reference) ──
+    # Per-batch individual matmul (numerically identical to reference)
     for b in range(batch_size):
-        seq_len = seq_lens_cpu[b]   # CPU list access, no GPU sync!
+        seq_len = seq_lens_cpu[b]   # CPU list, no GPU sync
         if seq_len == 0:
             continue
 
-        K_b  = K_gathered[b, :seq_len]      # [seq_len, head_dim] (view, no copy)
-        q_b  = q_f32[b]                     # [64, head_dim]
-        w_b  = weights[b]                   # [64]
+        K_b  = K_gathered[b, :seq_len]
+        q_b  = q_f32[b]
+        w_b  = weights[b]
 
-        # Exact reference computation
-        scores       = q_b @ K_b.T                             # [64, seq_len]
+        scores       = q_b @ K_b.T
         scores_relu  = torch.relu(scores)
-        final_scores = (scores_relu * w_b[:, None]).sum(0)     # [seq_len]
+        final_scores = (scores_relu * w_b[:, None]).sum(0)
 
         actual_k = min(topk, seq_len)
-        _, topk_pos = torch.topk(final_scores, actual_k)       # sorted=True (default)
+        _, topk_pos = torch.topk(final_scores, actual_k)  # sorted=True (default)
 
         page_in_seq    = (topk_pos // page_size).to(torch.long)
         offset_in_page = topk_pos % page_size
