@@ -1,8 +1,9 @@
 [solution]
-name = "eigenvalue-dsa-indexer-solution-v1"      # Solution name
-definition = "dsa_topk_indexer_fp8_h64_d128_topk2048_ps64"          # Track: fused_moe | sparse_attention | gated_delta_net
-author = "eigenvalue/wirybeaver"              # Team/author name
+name = "eigenvalue-dsa-indexer-cuda-v1"      # Solution name
+definition = "dsa_topk_indexer_fp8_h64_d128_topk2048_ps64"
+author = "eigenvalue/wirybeaver"
 
 [build]
-language = "triton"               # triton | cuda
-entry_point = "kernel.py::kernel"            # Kernel function name
+language = "cuda"
+entry_point = "kernel.cu::forward"
+binding = "torch"

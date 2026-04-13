@@ -53,12 +53,14 @@ def pack_solution(output_path: Path = None) -> Path:
         raise FileNotFoundError(f"Source directory not found: {source_dir}")
 
     # Create build spec
-    dps = build_config.get("destination_passing_style", True)
+    dps     = build_config.get("destination_passing_style", True)
+    binding = build_config.get("binding", None)
     spec = BuildSpec(
         language=language,
         target_hardware=["cuda"],
         entry_point=entry_point,
         destination_passing_style=dps,
+        binding=binding,
     )
 
     # Pack the solution
