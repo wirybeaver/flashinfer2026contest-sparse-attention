@@ -379,6 +379,8 @@ void dsa_indexer_forward(
             if (sl < max_seq)
                 final_scores_t[b].slice(0, sl, max_seq).fill_(-std::numeric_limits<float>::max());
         }
+    }
+
     // ── Steps 5+6: Top-K + physical index mapping via ATen ───────────────────
     // Pre-fill output with -1 (padding)
     topk_indices.fill_(-1);
@@ -389,9 +391,9 @@ void dsa_indexer_forward(
         int actual_k = std::min(TOPK, sl);
 
         auto fs_b  = final_scores_t[b].slice(0, 0, sl);   // [sl] float32
-        auto [vals, pos] = at::topk(fs_b, actual_k, /*dim=*/0,
+        auto topk_result = at::topk(fs_b, actual_k, /*dim=*/0,
                                      /*largest=*/true, /*sorted=*/true);
-        // pos: [actual_k] int64 sequential positions (0..sl-1)
+        auto pos = std::get<1>(topk_result);               // [actual_k] int64
 
         auto pos_i32     = pos.to(torch::kInt32);                           // [actual_k]
         auto page_in_seq = (pos_i32 / (int)PAGE_SIZE).to(torch::kInt64);   // [actual_k]
