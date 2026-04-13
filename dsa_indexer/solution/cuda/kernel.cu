@@ -341,9 +341,9 @@ void dsa_indexer_forward(
         K_out_ptr = K_out_t.data_ptr<float>();
     }
 
-    // ── Step 3: Matmul via ATen (guaranteed identical to Python's q @ K.T) ───
-    // Use at::mm per batch element — same cuBLAS path as Python reference.
-    // Copy seq_lens to CPU first for the loop.
+    // ── Step 3: Matmul via ATen per batch (identical to Python's q @ K.T) ────
+    scores_t.zero_();
+
     std::vector<int> seq_lens_host(batch);
     CUDA_CHECK(cudaMemcpyAsync(seq_lens_host.data(), sl_ptr,
                                batch * sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -352,58 +352,62 @@ void dsa_indexer_forward(
     for (int b = 0; b < batch; ++b) {
         int sl = seq_lens_host[b];
         if (sl == 0) continue;
-
-        // q_b: [64, 128], K_b: [sl, 128] — both from our pre-computed buffers
-        auto q_b = q_f32_aten[b];                          // [64, 128]
-        auto K_b = K_out_t[b].slice(0, 0, sl);             // [sl, 128]
-        auto scores_b = at::mm(q_b, K_b.t());              // [64, sl]
-        // Copy into our scores buffer at the right offset
-        scores_t[b].slice(1, 0, sl) = scores_b;            // scores[b, :, :sl] = scores_b
+        auto q_b = q_f32_aten[b];
+        auto K_b = K_out_t[b].slice(0, 0, sl);
+        auto s   = at::mm(q_b, K_b.t());              // [64, sl]
+        scores_t[b].narrow(1, 0, sl).copy_(s);
     }
 
-    // ── Step 4: ReLU + weighted sum via ATen (guaranteed identical to Python) ─
-    // Python: (relu(scores) * w[:,None]).sum(0) per batch element
-    {
-        // scores_t: [batch, 64, max_seq] but only [:sl] columns are valid per batch
-        // Apply relu in-place, then weighted sum over heads
-        for (int b = 0; b < batch; ++b) {
-            int sl = seq_lens_host[b];
-            if (sl == 0) continue;
-            auto scores_b = scores_t[b].slice(1, 0, sl);   // [64, sl]
-            auto w_b      = weights[b];                      // [64]
-            auto relu_b   = at::relu(scores_b);              // [64, sl]
-            // Weighted sum over heads: (relu_b * w_b[:,None]).sum(0) → [sl]
-            auto fs_b = (relu_b * w_b.unsqueeze(1)).sum(0);  // [sl]
-            final_scores_t[b].slice(0, 0, sl) = fs_b;
-            // Padding positions get -FLT_MAX
-            if (sl < max_seq)
-                final_scores_t[b].slice(0, sl, max_seq).fill_(-std::numeric_limits<float>::max());
+    // ── Step 4: Per-batch ReLU + weighted sum (identical to Python reference) ─
+    for (int b = 0; b < batch; ++b) {
+        int sl = seq_lens_host[b];
+        if (sl == 0) {
+            final_scores_t[b].fill_(-1e38f);
+            continue;
         }
+        auto sc_b  = scores_t[b].narrow(1, 0, sl);
+        auto w_b   = weights[b];
+        auto relu_b = at::relu(sc_b);
+        auto fs_b   = (relu_b * w_b.unsqueeze(1)).sum(0);   // [sl]
+        final_scores_t[b].narrow(0, 0, sl).copy_(fs_b);
+        if (sl < max_seq)
+            final_scores_t[b].narrow(0, sl, max_seq - sl).fill_(-1e38f);
     }
 
-    // ── Steps 5+6: Top-K + physical index mapping via ATen ───────────────────
-    // Pre-fill output with -1 (padding)
+    // ── Steps 5+6: Per-batch top-K + vectorized physical index mapping ────────
     topk_indices.fill_(-1);
+
+    // Collect all topk positions first, then map all to physical indices at once
+    auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(q_index_fp8.device());
+    auto all_topk_pos = torch::full({batch, TOPK}, -1L, i64_opts);  // [batch, TOPK] int64
 
     for (int b = 0; b < batch; ++b) {
         int sl = seq_lens_host[b];
         if (sl == 0) continue;
         int actual_k = std::min(TOPK, sl);
 
-        auto fs_b  = final_scores_t[b].slice(0, 0, sl);   // [sl] float32
-        auto topk_result = at::topk(fs_b, actual_k, /*dim=*/0,
-                                     /*largest=*/true, /*sorted=*/true);
-        auto pos = std::get<1>(topk_result);               // [actual_k] int64
-
-        auto pos_i32     = pos.to(torch::kInt32);                           // [actual_k]
-        auto page_in_seq = (pos_i32 / (int)PAGE_SIZE).to(torch::kInt64);   // [actual_k]
-        auto offset      = pos_i32 % (int)PAGE_SIZE;                        // [actual_k]
-        auto phys_pages  = block_table[b].index_select(0, page_in_seq);    // [actual_k]
-        auto phys_tok    = phys_pages * (int)PAGE_SIZE + offset;            // [actual_k] int32
-
-        // Write to output tensor (positions actual_k..TOPK-1 remain -1)
-        topk_indices.select(0, b).slice(0, 0, actual_k).copy_(phys_tok);
+        auto fs_b  = final_scores_t[b].narrow(0, 0, sl);
+        auto res   = at::topk(fs_b, actual_k, 0, true, true);
+        auto pos   = std::get<1>(res);                        // [actual_k] int64
+        all_topk_pos[b].narrow(0, 0, actual_k).copy_(pos);   // [actual_k] into [TOPK]
     }
+
+    // Vectorized physical index mapping for all (b, i) at once
+    auto valid_mask = all_topk_pos >= 0;                                  // [batch, TOPK]
+    auto safe_pos   = all_topk_pos.clamp_min(0).to(torch::kInt32);        // [batch, TOPK]
+    auto pg_in_seq  = (safe_pos / (int)PAGE_SIZE).to(torch::kLong);       // [batch, TOPK]
+    auto offset_t   = safe_pos % (int)PAGE_SIZE;                           // [batch, TOPK]
+
+    // Gather physical pages using 2D index
+    auto bt_base    = torch::arange(batch, i64_opts) * (long)max_num_pages;
+    auto gather_idx = (bt_base.unsqueeze(1) + pg_in_seq).reshape({-1});   // [batch*TOPK] int64
+    auto bt_flat    = block_table.reshape({-1});                           // [batch*max_pages] int32
+    auto phys_pages = bt_flat.index_select(0, gather_idx)
+                      .reshape({batch, TOPK});                             // [batch, TOPK] int32
+    auto phys_toks  = phys_pages * (int)PAGE_SIZE + offset_t;             // [batch, TOPK] int32
+
+    topk_indices.copy_(torch::where(valid_mask, phys_toks,
+                                    phys_toks.new_full({}, -1)));
 }
 
 // ---------------------------------------------------------------------------
