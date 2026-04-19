@@ -92,17 +92,22 @@ void dsa_indexer_forward(
     // ── Single large mm: [batch*64, 128] × [128, total_tokens] ───────────────
     auto scores_cat = at::mm(Q_flat, K_cat.t());  // [batch*64, total_tokens]
 
-    // ── Per-batch: extract scores, relu+weighted_sum, topk ───────────────────
+    // ── Vectorized relu + weighted multiply across ALL batches (2 launches) ───
+    // Instead of 32 × (relu + multiply) = 64 launches, do it once for all.
+    // weights_col [batch*64, 1] broadcasts over total_tokens columns.
+    auto weights_col  = weights.reshape({batch * NUM_HEADS, 1});
+    auto weighted_relu = at::relu(scores_cat) * weights_col;  // [batch*64, total_tokens]
+
+    // ── Per-batch sum + topk (2 launches × 32 = 64 vs 4 × 32 = 128) ─────────
     for (int b = 0; b < batch; ++b) {
         int sl = sl_host[b];
         if (sl == 0) continue;
 
         int tok_start = token_offsets[b];
-        auto scores_b = scores_cat.slice(0, b*NUM_HEADS, (b+1)*NUM_HEADS)
-                                   .slice(1, tok_start, tok_start + sl);
-
-        auto w_b  = weights[b];
-        auto fs   = (at::relu(scores_b) * w_b.unsqueeze(1)).sum(0);
+        auto wrl_b = weighted_relu.slice(0, b*NUM_HEADS, (b+1)*NUM_HEADS)
+                                   .slice(1, tok_start, tok_start + sl)
+                                   .contiguous();  // ensure same summation order as original
+        auto fs   = wrl_b.sum(0);  // [sl] exact float32
 
         int actual_k = std::min(TOPK, sl);
         auto res  = at::topk(fs, actual_k, 0, true, true);
