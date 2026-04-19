@@ -1,5 +1,5 @@
 [solution]
-name = "eigenvalue-dsa-indexer-cuda-v1"      # Solution name
+name = "eigenvalue-dsa-indexer-cuda-v3"      # Solution name
 definition = "dsa_topk_indexer_fp8_h64_d128_topk2048_ps64"
 author = "eigenvalue/wirybeaver"
 
