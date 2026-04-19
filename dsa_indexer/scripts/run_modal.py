@@ -45,6 +45,18 @@ image = (
 @app.function(image=image, gpu="B200:1", timeout=3600, volumes={VOLUME_MOUNT_PATH: trace_volume})
 def run_benchmark(solution: Solution, config: BenchmarkConfig = None) -> dict:
     """Run benchmark on Modal B200 and return results."""
+    import os
+    # Add CUTLASS include path so deep_gemm FP8 kernel headers compile correctly
+    try:
+        import flashinfer as _fi
+        _cutlass_inc = os.path.join(os.path.dirname(_fi.__file__), "data", "cutlass", "include")
+        if os.path.isdir(_cutlass_inc):
+            os.environ["CPATH"] = _cutlass_inc + ":" + os.environ.get("CPATH", "")
+    except Exception:
+        pass
+    # B200 is SM100a; tcgen05/UMMA instructions require sm_100a not sm_100
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "10.0a")
+
     if config is None:
         config = BenchmarkConfig(warmup_runs=3, iterations=100, num_trials=5)
 

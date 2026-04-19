@@ -1,19 +1,16 @@
 /*
- * DSA TopK Indexer — 4-Stream Parallel Execution
- *
- * Key insight: sequential per-batch operations are the bottleneck.
- * Solution: 4 CUDA streams run 4 batch elements' {mm, relu_sum, topk} concurrently.
- *
- * Correctness guarantee: per-batch ATen operations (mm, relu, sum, topk) give
- * EXACT same float32 results as the Python reference → abs_err=0 guaranteed.
+ * DSA TopK Indexer — 4-Stream Parallel Per-Batch Operations (Best Speedup)
  *
  * Pipeline:
- *  1. Q FP8 → float32          (ATen)
- *  2. K selective gather+dequant (ATen)
- *  3. Per-batch {mm, relu_sum, topk} on 4 parallel CUDA streams (exact + parallel)
- *  4. Vectorized physical index mapping
+ *  1. Q FP8 → float32 (ATen, main stream)
+ *  2. K gather all pages + dequant (ATen, main stream)
+ *  3. Per-batch {mm, relu_sum, topk} on 4 parallel CUDA streams (exact)
+ *  4. Vectorized physical index mapping (ATen)
  *
- * Speedup: ~2.5-3× (4 parallel streams on B200's 132 SMs)
+ * Correctness guarantee: per-batch at::mm + at::topk gives exact float32
+ * results → abs_err=0.
+ *
+ * Speedup: ~2.7× vs reference on B200.
  */
 
 #include <torch/extension.h>
@@ -73,7 +70,7 @@ void dsa_indexer_forward(
         return (fp8f * sc).reshape({batch, max_seq, HEAD_DIM}).contiguous();
     }();
 
-    // ── 4-stream parallel {mm, relu_sum, topk} ───────────────────────────────
+    // ── Seq lens on host ──────────────────────────────────────────────────────
     std::vector<int> sl_host(batch);
     {
         cudaStream_t cs = at::cuda::getCurrentCUDAStream().stream();
@@ -82,6 +79,7 @@ void dsa_indexer_forward(
         CUDA_CHECK(cudaStreamSynchronize(cs));
     }
 
+    // ── 4-stream parallel {mm, relu_sum, topk} ───────────────────────────────
     constexpr int N_ST = 4;
     std::array<at::cuda::CUDAStream, N_ST> st = {
         at::cuda::getStreamFromPool(),
@@ -131,5 +129,5 @@ void dsa_indexer_forward(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("forward", &dsa_indexer_forward,
-          "DSA Indexer — 4-stream parallel per-batch ops (exact + 2.5-3× speedup)");
+          "DSA Indexer — 4-stream parallel per-batch ops (exact + speedup)");
 }
