@@ -66,7 +66,7 @@ def _scatter_kernel(
 
     pacc_base    = token_id * pacc_stride_tok + par_id * pacc_stride_par
     pacc_offsets = pacc_base + head_range[:, None] * HEAD_CKV_C + dim_ckv[None, :]
-    tl.store(pacc_ptr + pacc_offsets, acc)
+    tl.store(pacc_ptr + pacc_offsets, acc.to(tl.bfloat16))
 
     pm_base = token_id * pm_stride_tok + par_id * pm_stride_par
     tl.store(pm_ptr + pm_base + head_range, m_ij)
@@ -104,7 +104,7 @@ def _merge_kernel(
                     + par_range[:, None] * pacc_stride_par
                     + head_id * HEAD_CKV_C
                     + dim_ckv[None, :])
-    acc_all = tl.load(pacc_ptr + pacc_offsets)
+    acc_all = tl.load(pacc_ptr + pacc_offsets).to(tl.float32)
     merged_acc = tl.sum(alpha[:, None] * acc_all, axis=0) / l_safe
 
     out_base = token_id * out_stride_tok + head_id * out_stride_head
@@ -122,14 +122,11 @@ def _get_workspace(num_tokens, n_par, num_heads, head_ckv, device):
     key = (num_tokens, n_par, num_heads, head_ckv, str(device))
     buf = _BUF_CACHE.get(key)
     if buf is None:
-        # Single contiguous buffer for pacc + pm + pl
-        pacc_size = num_tokens * n_par * num_heads * head_ckv
-        m_size = num_tokens * n_par * num_heads
-        total = pacc_size + 2 * m_size
-        buf_storage = torch.empty(total, dtype=torch.float32, device=device)
-        pacc = buf_storage[:pacc_size].view(num_tokens, n_par, num_heads, head_ckv)
-        pm = buf_storage[pacc_size:pacc_size + m_size].view(num_tokens, n_par, num_heads)
-        pl = buf_storage[pacc_size + m_size:].view(num_tokens, n_par, num_heads)
+        # pacc in bf16 (halves bandwidth), pm/pl in fp32
+        pacc = torch.empty(num_tokens, n_par, num_heads, head_ckv,
+                           dtype=torch.bfloat16, device=device)
+        pm = torch.empty(num_tokens, n_par, num_heads, dtype=torch.float32, device=device)
+        pl = torch.empty(num_tokens, n_par, num_heads, dtype=torch.float32, device=device)
         buf = (pacc, pm, pl)
         _BUF_CACHE[key] = buf
     return buf
