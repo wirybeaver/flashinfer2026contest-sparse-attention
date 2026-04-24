@@ -1,11 +1,13 @@
 """
-DSA Sparse Attention Triton Kernel - Best known configuration.
+DSA Sparse Attention Triton Kernel — Two-pass split-KV with cached workspace.
 
-Two-pass split-KV: BLOCK_KV=64, N_PAR=32
-- Scatter: Grid=[num_tokens, 32] with num_warps=8, num_stages=2
-- Merge: Grid=[num_tokens, 16] with loop-based accumulation
-
-Trying num_warps=16 for scatter to improve latency hiding for KV gathers.
+Architecture: scatter (per token, KV-split) → merge (per token, head).
+- BLOCK_KV=64, N_PAR=32 (2048/64). Scatter num_warps=4 (lower register pressure
+  → more concurrent blocks/SM); merge num_warps=8.
+- pacc partials stored in bf16 (halves merge bandwidth) with layout
+  [num_tokens, num_heads, N_PAR, HEAD_CKV] so per-head merge reads are contiguous.
+- Vectorized merge: load all N_PAR partials in one tile (vs 32 sequential loads).
+- Module-level workspace cache eliminates per-call torch.empty overhead.
 """
 
 import torch
