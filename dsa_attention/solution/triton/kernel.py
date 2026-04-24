@@ -98,21 +98,18 @@ def _merge_kernel(
     m_global = tl.max(m_parts)
     alpha    = tl.exp(m_parts - m_global)
     l_global = tl.sum(alpha * l_parts)
+    l_safe   = tl.maximum(l_global, 1e-9)
 
-    merged_acc = tl.zeros([HEAD_CKV_C], dtype=tl.float32)
-    for i in range(N_PAR):
-        pm_offset_i = token_id * pm_stride_tok + i * pm_stride_par + head_id
-        m_i = tl.load(pm_ptr + pm_offset_i)
-        ai  = tl.exp(m_i - m_global)
-        pacc_base = (token_id * pacc_stride_tok + i * pacc_stride_par
-                     + head_id * HEAD_CKV_C)
-        acc_i = tl.load(pacc_ptr + pacc_base + dim_ckv)
-        merged_acc = merged_acc + (ai / tl.maximum(l_global, 1e-9)) * acc_i
+    pacc_offsets = (token_id * pacc_stride_tok
+                    + par_range[:, None] * pacc_stride_par
+                    + head_id * HEAD_CKV_C
+                    + dim_ckv[None, :])
+    acc_all = tl.load(pacc_ptr + pacc_offsets)
+    merged_acc = tl.sum(alpha[:, None] * acc_all, axis=0) / l_safe
 
     out_base = token_id * out_stride_tok + head_id * out_stride_head
     tl.store(out_ptr + out_base + dim_ckv, merged_acc.to(tl.bfloat16))
 
-    l_safe = tl.maximum(l_global, 1e-9)
     lse    = (m_global + tl.log(l_safe)) * 1.4426950408889634
     tl.store(lse_ptr + token_id * lse_stride_tok + head_id, lse)
 
