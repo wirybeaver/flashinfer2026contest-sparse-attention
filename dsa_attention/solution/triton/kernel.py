@@ -30,6 +30,7 @@ def _scatter_kernel(
     HEAD_KPE_C:  tl.constexpr,
     BLOCK_KV:    tl.constexpr,
     TOPK_C:      tl.constexpr,
+    PACC_STRIDE_HEAD: tl.constexpr,
 ):
     token_id = tl.program_id(0)
     par_id   = tl.program_id(1)
@@ -64,8 +65,11 @@ def _scatter_kernel(
     l_ij = tl.sum(p, axis=1)
     acc  = tl.dot(p.to(kc.dtype), kc)
 
+    # pacc layout [num_tokens, NUM_HEADS, N_PAR, HEAD_CKV] for contiguous merge reads.
+    # stride (num_heads * N_PAR * head_ckv, N_PAR * head_ckv, head_ckv, 1)
     pacc_base    = token_id * pacc_stride_tok + par_id * pacc_stride_par
-    pacc_offsets = pacc_base + head_range[:, None] * HEAD_CKV_C + dim_ckv[None, :]
+    # offsets: head h maps to h * N_PAR_STRIDE + par's offset already in pacc_base
+    pacc_offsets = pacc_base + head_range[:, None] * PACC_STRIDE_HEAD + dim_ckv[None, :]
     tl.store(pacc_ptr + pacc_offsets, acc.to(tl.bfloat16))
 
     pm_base = token_id * pm_stride_tok + par_id * pm_stride_par
@@ -76,7 +80,7 @@ def _scatter_kernel(
 @triton.jit
 def _merge_kernel(
     pacc_ptr, pm_ptr, pl_ptr,
-    pacc_stride_tok, pacc_stride_par,
+    pacc_stride_tok, pacc_stride_head,
     pm_stride_tok,   pm_stride_par,
     out_ptr, out_stride_tok, out_stride_head,
     lse_ptr, lse_stride_tok,
@@ -101,8 +105,8 @@ def _merge_kernel(
     l_safe   = tl.maximum(l_global, 1e-9)
 
     pacc_offsets = (token_id * pacc_stride_tok
-                    + par_range[:, None] * pacc_stride_par
-                    + head_id * HEAD_CKV_C
+                    + head_id * pacc_stride_head
+                    + par_range[:, None] * HEAD_CKV_C
                     + dim_ckv[None, :])
     acc_all = tl.load(pacc_ptr + pacc_offsets).to(tl.float32)
     merged_acc = tl.sum(alpha[:, None] * acc_all, axis=0) / l_safe
@@ -118,12 +122,13 @@ _BUF_CACHE = {}
 
 
 def _get_workspace(num_tokens, n_par, num_heads, head_ckv, device):
-    """Module-level workspace cache to avoid per-call torch.empty overhead."""
+    """Module-level workspace cache to avoid per-call torch.empty overhead.
+    pacc layout [num_tokens, num_heads, N_PAR, head_ckv] for contiguous per-head merge reads.
+    """
     key = (num_tokens, n_par, num_heads, head_ckv, str(device))
     buf = _BUF_CACHE.get(key)
     if buf is None:
-        # pacc in bf16 (halves bandwidth), pm/pl in fp32
-        pacc = torch.empty(num_tokens, n_par, num_heads, head_ckv,
+        pacc = torch.empty(num_tokens, num_heads, n_par, head_ckv,
                            dtype=torch.bfloat16, device=device)
         pm = torch.empty(num_tokens, n_par, num_heads, dtype=torch.float32, device=device)
         pl = torch.empty(num_tokens, n_par, num_heads, dtype=torch.float32, device=device)
@@ -168,7 +173,7 @@ def kernel(
         sparse_indices, sparse_indices.stride(0),
         sm_scale,
         pacc, pm, pl,
-        pacc.stride(0), pacc.stride(1),
+        pacc.stride(0), pacc.stride(2),  # stride(2) is the par stride (after num_heads)
         pm.stride(0),   pm.stride(1),
         num_tokens,
         NUM_HEADS_C=num_heads,
@@ -176,13 +181,14 @@ def kernel(
         HEAD_KPE_C=head_kpe,
         BLOCK_KV=BLOCK_KV,
         TOPK_C=topk,
-        num_warps=4,    # Try fewer warps per block, more blocks per SM
+        PACC_STRIDE_HEAD=pacc.stride(1),
+        num_warps=4,
         num_stages=2,
     )
 
     _merge_kernel[(num_tokens, num_heads)](
         pacc, pm, pl,
-        pacc.stride(0), pacc.stride(1),
+        pacc.stride(0), pacc.stride(1),  # stride(1) is the head stride
         pm.stride(0),   pm.stride(1),
         output, output.stride(0), output.stride(1),
         lse,   lse.stride(0),
