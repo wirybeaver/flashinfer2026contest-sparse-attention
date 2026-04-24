@@ -121,6 +121,27 @@ def _merge_kernel(
     tl.store(lse_ptr + token_id * lse_stride_tok + head_id, lse)
 
 
+_BUF_CACHE = {}
+
+
+def _get_workspace(num_tokens, n_par, num_heads, head_ckv, device):
+    """Module-level workspace cache to avoid per-call torch.empty overhead."""
+    key = (num_tokens, n_par, num_heads, head_ckv, str(device))
+    buf = _BUF_CACHE.get(key)
+    if buf is None:
+        # Single contiguous buffer for pacc + pm + pl
+        pacc_size = num_tokens * n_par * num_heads * head_ckv
+        m_size = num_tokens * n_par * num_heads
+        total = pacc_size + 2 * m_size
+        buf_storage = torch.empty(total, dtype=torch.float32, device=device)
+        pacc = buf_storage[:pacc_size].view(num_tokens, n_par, num_heads, head_ckv)
+        pm = buf_storage[pacc_size:pacc_size + m_size].view(num_tokens, n_par, num_heads)
+        pl = buf_storage[pacc_size + m_size:].view(num_tokens, n_par, num_heads)
+        buf = (pacc, pm, pl)
+        _BUF_CACHE[key] = buf
+    return buf
+
+
 def kernel(
     q_nope: torch.Tensor,
     q_pe: torch.Tensor,
@@ -147,10 +168,7 @@ def kernel(
     N_PAR    = topk // BLOCK_KV   # 32
 
     device = q_nope.device
-    pacc = torch.empty(num_tokens, N_PAR, num_heads, head_ckv,
-                       dtype=torch.float32, device=device)
-    pm   = torch.empty(num_tokens, N_PAR, num_heads, dtype=torch.float32, device=device)
-    pl   = torch.empty(num_tokens, N_PAR, num_heads, dtype=torch.float32, device=device)
+    pacc, pm, pl = _get_workspace(num_tokens, N_PAR, num_heads, head_ckv, device)
 
     _scatter_kernel[(num_tokens, N_PAR)](
         q_nope, q_nope.stride(0), q_nope.stride(1),
