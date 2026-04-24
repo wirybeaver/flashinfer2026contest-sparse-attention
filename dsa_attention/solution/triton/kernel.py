@@ -168,7 +168,7 @@ def kernel(
         HEAD_KPE_C=head_kpe,
         BLOCK_KV=BLOCK_KV,
         TOPK_C=topk,
-        num_warps=8,    # Best from sweep
+        num_warps=4,    # Try fewer warps per block, more blocks per SM
         num_stages=2,
     )
 
