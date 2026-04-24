@@ -190,5 +190,5 @@ def kernel(
         N_PAR=N_PAR,
         NUM_HEADS_C=num_heads,
         HEAD_CKV_C=head_ckv,
-        num_warps=4,
+        num_warps=8,
     )
