@@ -33,8 +33,6 @@ def _scatter_kernel(
 ):
     token_id = tl.program_id(0)
     par_id   = tl.program_id(1)
-    if token_id >= num_tokens:
-        return
 
     head_range = tl.arange(0, NUM_HEADS_C)
     dim_ckv    = tl.arange(0, HEAD_CKV_C)
@@ -89,8 +87,6 @@ def _merge_kernel(
 ):
     token_id = tl.program_id(0)
     head_id  = tl.program_id(1)
-    if token_id >= num_tokens:
-        return
 
     dim_ckv   = tl.arange(0, HEAD_CKV_C)
     par_range = tl.arange(0, N_PAR)
