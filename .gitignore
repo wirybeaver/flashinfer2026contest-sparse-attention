@@ -217,3 +217,7 @@ CLAUDE.md
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Local experiment scratch
+dsa_attention/.experiments.md
+.experiments.md
